@@ -6,24 +6,51 @@
 // Sends LoginOpcode::Register on connect so compositor routes all input here.
 // Lists users via LoginOpcode::ListUsers, authenticates via LoginOpcode::Authenticate.
 // On AuthResult{success_=1}: std::exit(0) — LoginService will spawn xshell.
+//
+// The people who can sign in are listed (no name to type): one is chosen, with their
+// picture and the password. In the corner: the keyboard's layout, accessibility (high
+// contrast, bigger text) and Sleep, Restart, Shut Down (the power service's, as the
+// desktop's are). After wrong passwords it says how long till the next try.
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/xbus_client.h"
+#include "xkit/sign_in.h"
+#include "shared/icons.h"
 #include "shared/protocol.h"
-#include <memory>
-#include <string>
-#include <vector>
-#include <cstring>
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 #include <unistd.h>
 
 using namespace fbx::xkit;
+using namespace fbx::xkit::signin;
 using namespace fbx::shared;
 
-static std::string currentTime() {
+namespace {
+
+// A row in a list or menu: what it shows starts at the left, as in other menus.
+std::shared_ptr<ButtonWidget> listButton(Widgets what, std::function<void()> pressed, float width, float gap) {
+    auto row = std::make_shared<FlexRow>(std::move(what));
+    row->setGap(gap);
+    row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    row->setFixedSize(width - 16, 0);
+    auto b = std::make_shared<ButtonWidget>(row, std::move(pressed));
+    b->setPadding(8);
+    b->setBorderRadius(8);
+    b->setFixedSize(width, 0);
+    b->setBackgroundColor(Color{0, 0, 0, 0});
+    return b;
+}
+
+std::string currentTime() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
     ::localtime_r(&t, &tm);
@@ -32,7 +59,7 @@ static std::string currentTime() {
     return buf;
 }
 
-static std::string currentDate() {
+std::string currentDate() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
     ::localtime_r(&t, &tm);
@@ -41,184 +68,272 @@ static std::string currentDate() {
     return buf;
 }
 
-static std::string getHostname() {
-    char buf[256] = {};
-    ::gethostname(buf, sizeof(buf) - 1);
-    return buf[0] ? buf : "freebsd-x";
+// The layouts Settings offers (apps/Settings.xapp/src/moved.cc), the commonest.
+struct Layout { const char* code; const char* variant; const char* name; };
+constexpr Layout kLayouts[] = {
+    {"us", "", "English (US)"}, {"gb", "", "English (UK)"}, {"kr", "", "Korean"}, {"jp", "", "Japanese"},
+    {"de", "", "German"}, {"fr", "", "French"}, {"es", "", "Spanish"}, {"it", "", "Italian"},
+    {"us", "dvorak", "English (US, Dvorak)"},
+};
+
+XBusClient* g_xbus = nullptr;   // (the UI thread's)
+
+template <typename T>
+void tell(const char* service, uint32_t op, const T& what) {
+    if (g_xbus) g_xbus->Call(service, op, {reinterpret_cast<const uint8_t*>(&what), sizeof(what)}, nullptr);
 }
 
+struct Person { std::string login, name; };
+
+struct Greeter {
+    std::vector<Person> people;
+    size_t chosen = 0;
+    std::shared_ptr<FlexColumn> face, others, popup;
+    std::shared_ptr<TextWidget> name, clock, date, layout_code;
+    std::shared_ptr<Password> password;
+    std::shared_ptr<SwitchWidget> contrast, bigger;
+    std::string open_popup;   // "", "keyboard", "access", "power"
+
+    void choose(size_t i) {
+        if (i >= people.size()) return;
+        chosen = i;
+        face->clearChildren();
+        face->addChild(fbx::xkit::signin::face(people[i].login, people[i].name, 168));
+        name->setText(people[i].name);
+        password->clear();
+        // The others, at the bottom left (not when there's only the one).
+        others->clearChildren();
+        if (people.size() > 1) {
+            for (size_t k = 0; k < people.size(); ++k) {
+                auto b = listButton({fbx::xkit::signin::face(people[k].login, people[k].name, 36), text(people[k].name, 15)},
+                                    [this, k] { choose(k); }, 260, 10);
+                b->setBackgroundColor(k == chosen ? kGlass : Color{0, 0, 0, 0});
+                b->setAccessibilityLabel(people[k].name + (k == chosen ? ", chosen" : ""));
+                others->addChild(b);
+            }
+        }
+        password->field->focus();
+        XApplication::requestFrame();
+    }
+
+    void show(const std::string& which) {
+        open_popup = open_popup == which ? "" : which;
+        popup->clearChildren();
+        popup->setVisibility(!open_popup.empty());
+        auto line = [](std::shared_ptr<Widget> a, std::shared_ptr<Widget> b) {
+            auto r = std::make_shared<FlexRow>(Widgets{a, b});
+            r->setFixedSize(260, 0);
+            r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            r->setMainAxisAlignment(MainAxisAlignment::SpaceBetween);
+            return r;
+        };
+        if (open_popup == "keyboard") {
+            popup->addChild(text("Keyboard layout", 15, kSoft));
+            for (const Layout& l : kLayouts) {
+                auto b = listButton({text(l.name, 14)}, [this, &l] {
+                    KeymapRequest r{};
+                    std::strncpy(r.layout_, l.code, sizeof(r.layout_) - 1);
+                    std::strncpy(r.variant_, l.variant, sizeof(r.variant_) - 1);
+                    tell("com.freebsdx.Keymap", static_cast<uint32_t>(KeymapOpcode::SetLayout), r);
+                    showLayout(l.code);
+                    show("");
+                }, 260, 0);
+                b->setBorderRadius(6);
+                b->setBackgroundColor(Color{0, 0, 0, 0});
+                b->setAccessibilityLabel(l.name);
+                popup->addChild(b);
+            }
+        } else if (open_popup == "access") {
+            popup->addChild(text("Accessibility", 15, kSoft));
+            popup->addChild(line(text("High contrast", 14), contrast));
+            popup->addChild(line(text("Bigger text", 14), bigger));
+        } else if (open_popup == "power") {
+            auto act = [this](const char* sign, const char* word, std::function<void()> f) {
+                auto b = listButton({text(sign, 16), text(word, 14)}, [this, f] { show(""); f(); }, 200, 8);
+                b->setAccessibilityLabel(word);
+                return b;
+            };
+            popup->addChild(act(ICON_SLEEP, "Sleep", [] { if (g_xbus) g_xbus->Call("com.freebsdx.Power", static_cast<uint32_t>(PowerOpcode::Suspend), {}, nullptr); }));
+            popup->addChild(act(ICON_RESET, "Restart", [] { if (g_xbus) g_xbus->Call("com.freebsdx.Power", static_cast<uint32_t>(PowerOpcode::Reboot), {}, nullptr); }));
+            popup->addChild(act(ICON_POWER, "Shut Down", [] { if (g_xbus) g_xbus->Call("com.freebsdx.System", 0x02u, {}, nullptr); }));
+        }
+        if (open_popup.empty()) password->field->focus();
+        XApplication::requestFrame();
+    }
+
+    void showLayout(const std::string& code) {
+        std::string up = code.empty() ? "US" : code;
+        for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        layout_code->setText(up);
+        XApplication::requestFrame();
+    }
+};
+
+std::shared_ptr<Widget> anchored(std::shared_ptr<Widget> w, StackAnchor a, float top, float right, float bottom, float left) {
+    w->setStackAnchor(a);
+    w->setMargin(top, right, bottom, left);
+    return w;
+}
+
+}  // namespace
+
 int main(int /*argc*/, char** /*argv*/) {
-    // ── Clock & date ──────────────────────────────────────────────────────────
-    auto clock_w = std::make_shared<TextWidget>(currentTime(), 72.0f);
-    clock_w->setColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
-    clock_w->setAlignment(Alignment::Center);
+    auto g = std::make_shared<Greeter>();
 
-    auto date_w = std::make_shared<TextWidget>(currentDate(), 20.0f);
-    date_w->setColor(Color{0.8f, 0.8f, 0.8f, 1.0f});
-    date_w->setAlignment(Alignment::Center);
-
-    // ── Hostname label ────────────────────────────────────────────────────────
-    auto host_w = std::make_shared<TextWidget>(getHostname(), 14.0f);
-    host_w->setColor(Color{0.55f, 0.55f, 0.60f, 1.0f});
-    host_w->setAlignment(Alignment::Center);
-
-    // ── Username (ID) field ───────────────────────────────────────────────────
-    // Starts empty with a "username" placeholder — the user types their own
-    // account. Autofocus makes it typeable immediately, without needing a click.
-    auto id_input = std::make_shared<TextInputWidget>("");
-    id_input->setFixedSize(280.0f, 38.0f);
-    id_input->setFontSize(18.0f);
-    id_input->setPlaceholder("username");
-    id_input->setAutofocus(true);
-
-    // ── Password field ────────────────────────────────────────────────────────
-    auto pw_input = std::make_shared<TextInputWidget>("");
-    pw_input->setFixedSize(280.0f, 38.0f);
-    pw_input->setFontSize(18.0f);
-    pw_input->setPlaceholder("password");
-    pw_input->setPasswordMode(true);
-
-    // ── Status label ──────────────────────────────────────────────────────────
-    auto status_w = std::make_shared<TextWidget>("", 14.0f);
-    status_w->setColor(Color{1.0f, 0.35f, 0.35f, 1.0f});
-    status_w->setAlignment(Alignment::Center);
-
-    // ── Sign In button (wired in on_init) ─────────────────────────────────────
-    // An arrow icon rather than a text label: a rounded accent button that reads
-    // as "go / submit".
-    auto btn_label = std::make_shared<TextWidget>("\xE2\x86\x92", 22.0f); // U+2192 →
-    btn_label->setColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
-    btn_label->setAlignment(Alignment::Center);
-    auto signin_btn = std::make_shared<ButtonWidget>(btn_label, [](){});
-    signin_btn->setFixedSize(44.0f, 44.0f);              // round: radius = size/2
-    signin_btn->setBackgroundColor(Color{0.20f, 0.47f, 0.96f, 1.0f});
-    signin_btn->setBorderRadius(22.0f);
-
-    // Right-align the round icon button under the 280px-wide fields.
-    auto btn_row = std::make_shared<FlexRow>(
-        std::vector<std::shared_ptr<Widget>>{ signin_btn });
-    btn_row->setFixedSize(280.0f, 44.0f);
-    btn_row->setMainAxisAlignment(MainAxisAlignment::End);
-    btn_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-
-    // ── Layout ────────────────────────────────────────────────────────────────
-    auto center_col = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{
-            clock_w,
-            std::make_shared<Spacer>(0, 4),
-            date_w,
-            std::make_shared<Spacer>(0, 4),
-            host_w,
-            std::make_shared<Spacer>(0, 40),
-            id_input,
-            std::make_shared<Spacer>(0, 12),
-            pw_input,
-            std::make_shared<Spacer>(0, 16),
-            btn_row,
-            std::make_shared<Spacer>(0, 8),
-            status_w,
+    // ── In the middle: the chosen one ─────────────────────────────────────────
+    g->face = std::make_shared<FlexColumn>();
+    g->face->addChild(picture("", 168));
+    g->name = text("", 28);
+    g->password = std::make_shared<Password>([gp = g.get()](const std::string& pw) {
+        if (gp->people.empty() || !g_xbus) return;
+        LoginAuthRequest req{};
+        std::strncpy(req.username_, gp->people[gp->chosen].login.c_str(), sizeof(req.username_) - 1);
+        std::strncpy(req.password_, pw.c_str(), sizeof(req.password_) - 1);
+        gp->password->say("Signing in…");
+        g_xbus->Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Authenticate),
+                     {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [gp](const XBusMessage& resp) {
+            LoginAuthResult r{};
+            std::memcpy(&r, resp.payload_, sizeof(r));
+            if (r.success_) std::exit(0);   // LoginService starts the desktop
+            gp->password->refused(r.locked_out_ ? "Too many tries" : "That password isn't right", r.retry_after_s_);
         });
-    center_col->setGap(0.0f);
-    center_col->setMainAxisAlignment(MainAxisAlignment::Center);
-    center_col->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        ::explicit_bzero(req.password_, sizeof(req.password_));
+    });
+    auto middle = std::make_shared<FlexColumn>(Widgets{g->face, std::make_shared<Spacer>(0, 6), g->name, std::make_shared<Spacer>(0, 14),
+                                                       g->password->all, std::make_shared<Spacer>(0, 60)});
+    middle->setGap(6);
+    middle->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
-    // Background stack: dark fallback → wallpaper slot → scrim → auth panel
+    // ── Bottom left: the others; bottom right: the time and the corner buttons ─
+    g->others = std::make_shared<FlexColumn>();
+    g->others->setGap(4);
+    g->clock = text(currentTime(), 20, kSoft);
+    g->date = text(currentDate(), 13, kSoft);
+    auto when = std::make_shared<FlexColumn>(Widgets{g->clock, g->date});
+    when->setCrossAxisAlignment(CrossAxisAlignment::End);
+    g->layout_code = text("US", 13);
+    auto kb_row = std::make_shared<FlexRow>(Widgets{text(ICON_KEYBOARD, 16), g->layout_code});
+    kb_row->setGap(6);
+    kb_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    auto kb = std::make_shared<ButtonWidget>(kb_row, [gp = g.get()] { gp->show("keyboard"); });
+    kb->setFixedSize(76, 44);
+    kb->setBorderRadius(22);
+    kb->setBackgroundColor(kGlass);
+    kb->setAccessibilityLabel("Keyboard layout");
+    auto corner = std::make_shared<FlexRow>(Widgets{when, std::make_shared<Spacer>(8, 0), kb,
+        roundButton(ICON_ACCESSIBILITY, "Accessibility", [gp = g.get()] { gp->show("access"); }),
+        roundButton(ICON_POWER, "Power", [gp = g.get()] { gp->show("power"); })});
+    corner->setGap(10);
+    corner->setCrossAxisAlignment(CrossAxisAlignment::Center);
+
+    g->contrast = std::make_shared<SwitchWidget>(false, [](bool on) {
+        AccessibilityToggleRequest r{};
+        r.enabled_ = on ? 1u : 0u;
+        tell("com.freebsdx.A11ySettings", static_cast<uint32_t>(AccessibilitySettingsOpcode::SetHighContrast), r);
+    });
+    g->contrast->setAccessibilityLabel("High contrast");
+    g->bigger = std::make_shared<SwitchWidget>(false, [](bool on) {
+        AccessibilityFontRequest r{};
+        r.preset_ = on ? 2u : 1u;
+        tell("com.freebsdx.A11ySettings", static_cast<uint32_t>(AccessibilitySettingsOpcode::SetFontSize), r);
+    });
+    g->bigger->setAccessibilityLabel("Bigger text");
+    g->popup = std::make_shared<FlexColumn>();
+    g->popup->setGap(6);
+    g->popup->setPadding(14);
+    g->popup->setBorderRadius(12);
+    g->popup->setBackgroundColor(Color{0.10f, 0.11f, 0.14f, 0.96f});
+    g->popup->setVisibility(false);
+
+    // Background stack: dark fallback → wallpaper slot → scrim → the rest
     auto wallpaper_bg = std::make_shared<ContainerWidget>(nullptr);
     wallpaper_bg->setBackgroundColor(Color{0.05f, 0.05f, 0.08f, 1.0f});
     wallpaper_bg->setFixedSize(10000.0f, 10000.0f);
-
-    auto wallpaper_slot = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
+    auto wallpaper_slot = std::make_shared<FlexColumn>(Widgets{});
     wallpaper_slot->setFixedSize(10000.0f, 10000.0f);
-
     auto scrim = std::make_shared<ContainerWidget>(nullptr);
-    scrim->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.45f});
+    scrim->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.50f});
     scrim->setFixedSize(10000.0f, 10000.0f);
 
-    // NOTE: center_col goes directly into the Stack. Wrapping it in a
-    // ContainerWidget (a fixed-size-less RenderBox) collapsed it to 0x0, which
-    // stopped the Stack from centering the login panel on screen.
-    auto root = std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{
-        wallpaper_bg, wallpaper_slot, scrim, center_col});
+    // (The middle column goes straight into the Stack: in a ContainerWidget it was 0x0.)
+    auto root = std::make_shared<StackWidget>(Widgets{wallpaper_bg, wallpaper_slot, scrim, middle,
+        anchored(g->others, StackAnchor::BottomLeft, 0, 0, 28, 28), anchored(corner, StackAnchor::BottomRight, 0, 28, 26, 0),
+        anchored(g->popup, StackAnchor::BottomRight, 0, 28, 84, 0)});
     root->setAlignment(Alignment::Center);
+
+    XApplication::setOnShortcut([gp = g.get()](const InputMessage& m) {
+        gp->password->keyed(m);
+        if (m.type_ == InputEventType::KeyPress && m.value_a_ == 1 && !gp->open_popup.empty()) { gp->show(""); return true; }   // Esc
+        return false;
+    });
 
     return XApplication::Run(root, "/tmp/freebsdx.sock",
                              /*sandboxed=*/false, /*is_shell=*/true,
-        [clock_w, date_w, id_input, pw_input, status_w, signin_btn,
-         wallpaper_slot](XBusClient& xbus) {
+        [g, wallpaper_slot](XBusClient& xbus) {
             XApplication::setTitle("Login");
+            g_xbus = &xbus;
 
-            // Register with LoginService
-            xbus.Call("com.freebsdx.Login",
-                      static_cast<uint32_t>(LoginOpcode::Register),
-                      {}, nullptr);
+            xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Register), {}, nullptr);
 
-            // Load wallpaper from server config
-            static const ImageFitMode kFitMap[] = {
-                ImageFitMode::Cover, ImageFitMode::Contain,
-                ImageFitMode::Stretch, ImageFitMode::Center
-            };
-            xbus.Call("com.freebsdx.Wallpaper",
-                static_cast<uint32_t>(WallpaperOpcode::GetWallpaper), {},
+            static const ImageFitMode kFitMap[] = {ImageFitMode::Cover, ImageFitMode::Contain, ImageFitMode::Stretch, ImageFitMode::Center};
+            xbus.Call("com.freebsdx.Wallpaper", static_cast<uint32_t>(WallpaperOpcode::GetWallpaper), {},
                 [wallpaper_slot](const XBusMessage& resp) {
                     WallpaperSetRequest r{};
                     std::memcpy(&r, resp.payload_, sizeof(r));
                     if (r.path_[0]) {
-                        auto fit = kFitMap[r.fit_mode_ < 4 ? r.fit_mode_ : 0];
                         auto img = std::make_shared<ImageWidget>(std::string(r.path_));
                         img->setFixedSize(10000.0f, 10000.0f);
-                        img->setFitMode(fit);
+                        img->setFitMode(kFitMap[r.fit_mode_ < 4 ? r.fit_mode_ : 0]);
                         wallpaper_slot->addChild(img);
                     }
                 });
 
-            // Clock update on any broadcast
-            xbus.OnBroadcast([clock_w, date_w](const XBusMessage& msg) {
-                clock_w->setText(currentTime());
-                date_w->setText(currentDate());
-                (void)msg;
+            // As they are: the layout, high contrast, the text's size.
+            xbus.Call("com.freebsdx.Keymap", static_cast<uint32_t>(KeymapOpcode::GetLayout), {}, [gp = g.get()](const XBusMessage& m) {
+                KeymapRequest r{};
+                std::memcpy(&r, m.payload_, sizeof(r));
+                r.layout_[sizeof(r.layout_) - 1] = '\0';
+                gp->showLayout(r.layout_);
+            });
+            xbus.Call("com.freebsdx.A11ySettings", static_cast<uint32_t>(AccessibilitySettingsOpcode::GetSettings), {}, [gp = g.get()](const XBusMessage& m) {
+                AccessibilityQuickSettings s{};
+                std::memcpy(&s, m.payload_, sizeof(s));
+                gp->contrast->setValue(s.high_contrast_ != 0);
+                gp->bigger->setValue(s.font_size_preset_ >= 2);
+                XApplication::requestFrame();
             });
 
-            // Authenticate the typed username + password. LoginService verifies
-            // against the system and, on success, we exit(0) so it spawns xshell.
-            auto do_login = [&xbus, id_input, pw_input, status_w]() {
-                std::string uname = id_input->text();
-                std::string pw    = pw_input->text();
-                if (uname.empty()) { status_w->setText("Enter a username"); return; }
-                if (pw.empty())    { status_w->setText("Enter a password"); return; }
+            // The people: one page each, then one that isn't (they aren't replies).
+            auto found = std::make_shared<std::vector<Person>>();
+            xbus.OnBroadcast([gp = g.get(), found](const XBusMessage& msg) {
+                if (std::strncmp(msg.service_name_, "com.freebsdx.Login", sizeof(msg.service_name_)) != 0 ||
+                    msg.opcode_ != static_cast<uint32_t>(LoginOpcode::UsersPage)) return;
+                LoginUsersPage p{};
+                std::memcpy(&p, msg.payload_, sizeof(p));
+                p.username_[sizeof(p.username_) - 1] = p.display_name_[sizeof(p.display_name_) - 1] = '\0';
+                if (p.valid_) { found->push_back({p.username_, p.display_name_[0] ? p.display_name_ : p.username_}); return; }
+                gp->people = std::move(*found);
+                found->clear();
+                // The one this desktop is started for, else the first.
+                const char* me = ::getenv("USER");
+                const auto it = std::ranges::find_if(gp->people, [me](const Person& q) { return me && q.login == me; });
+                gp->choose(it == gp->people.end() ? 0 : static_cast<size_t>(it - gp->people.begin()));
+            });
+            xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::ListUsers), {}, nullptr);
 
-                LoginAuthRequest req{};
-                std::strncpy(req.username_, uname.c_str(), sizeof(req.username_) - 1);
-                std::strncpy(req.password_, pw.c_str(),    sizeof(req.password_) - 1);
-
-                xbus.Call("com.freebsdx.Login",
-                          static_cast<uint32_t>(LoginOpcode::Authenticate),
-                          {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                          [status_w](const XBusMessage& resp) {
-                              LoginAuthResult result{};
-                              std::memcpy(&result, resp.payload_, sizeof(result));
-                              if (result.success_) {
-                                  std::exit(0); // LoginService will spawn xshell
-                              } else if (result.locked_out_) {
-                                  status_w->setText("Too many attempts — locked out. Try again in "
-                                                    + std::to_string(result.retry_after_s_) + "s");
-                              } else if (result.retry_after_s_ > 0) {
-                                  status_w->setText("Please wait "
-                                                    + std::to_string(result.retry_after_s_)
-                                                    + "s before retrying");
-                              } else {
-                                  status_w->setText("Incorrect username or password");
-                              }
-                          });
-            };
-
-            // Keyboard flow: Enter on the username field advances to the password
-            // field; Enter on the password field (or the Sign In button) logs in.
-            id_input->setOnSubmit([pw_input](const std::string&) { pw_input->focus(); });
-            pw_input->setOnSubmit([do_login](const std::string&) { do_login(); });
-
-            // Set the click handler in place — do NOT reassign *signin_btn (that
-            // would reset the button's size/background/radius to defaults).
-            signin_btn->setOnPressed(do_login);
+            // Once a second, on the UI thread: the clock, and the wait after wrong passwords.
+            std::thread([gp = g.get()] {
+                while (true) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    XApplication::post([gp] {
+                        if (const std::string t = currentTime(); t != gp->clock->text()) {
+                            gp->clock->setText(t);
+                            gp->date->setText(currentDate());
+                        }
+                        gp->password->second();
+                        XApplication::requestFrame();
+                    });
+                }
+            }).detach();
         });
 }
