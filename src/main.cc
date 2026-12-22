@@ -83,13 +83,13 @@ void tell(const char* service, uint32_t op, const T& what) {
     if (g_xbus) g_xbus->Call(service, op, {reinterpret_cast<const uint8_t*>(&what), sizeof(what)}, nullptr);
 }
 
-struct Person { std::string login, name; };
+struct Person { std::string login, name; bool signed_in = false; };
 
 struct Greeter {
     std::vector<Person> people;
     size_t chosen = 0;
     std::shared_ptr<FlexColumn> face, others, popup;
-    std::shared_ptr<TextWidget> name, clock, date, layout_code;
+    std::shared_ptr<TextWidget> name, signed_in, clock, date, layout_code;
     std::shared_ptr<Password> password;
     std::shared_ptr<SwitchWidget> contrast, bigger;
     std::string open_popup;   // "", "keyboard", "access", "power"
@@ -100,15 +100,24 @@ struct Greeter {
         face->clearChildren();
         face->addChild(fbx::xkit::signin::face(people[i].login, people[i].name, 168));
         name->setText(people[i].name);
+        // Theirs is open, behind: the password brings it back as they left it.
+        signed_in->setText(people[i].signed_in ? "Signed in" : "");
         password->clear();
         // The others, at the bottom left (not when there's only the one).
         others->clearChildren();
         if (people.size() > 1) {
             for (size_t k = 0; k < people.size(); ++k) {
-                auto b = listButton({fbx::xkit::signin::face(people[k].login, people[k].name, 36), text(people[k].name, 15)},
+                std::shared_ptr<Widget> who = text(people[k].name, 15);
+                if (people[k].signed_in) {
+                    auto both = std::make_shared<FlexColumn>(Widgets{who, text("Signed in", 12, kSoft)});
+                    both->setGap(2);
+                    who = both;
+                }
+                auto b = listButton({fbx::xkit::signin::face(people[k].login, people[k].name, 36), who},
                                     [this, k] { choose(k); }, 260, 10);
                 b->setBackgroundColor(k == chosen ? kGlass : Color{0, 0, 0, 0});
-                b->setAccessibilityLabel(people[k].name + (k == chosen ? ", chosen" : ""));
+                b->setAccessibilityLabel(people[k].name + (people[k].signed_in ? ", signed in" : "") +
+                                         (k == chosen ? ", chosen" : ""));
                 others->addChild(b);
             }
         }
@@ -184,6 +193,7 @@ int main(int /*argc*/, char** /*argv*/) {
     g->face = std::make_shared<FlexColumn>();
     g->face->addChild(picture("", 168));
     g->name = text("", 28);
+    g->signed_in = text("", 14, kSoft);
     g->password = std::make_shared<Password>([gp = g.get()](const std::string& pw) {
         if (gp->people.empty() || !g_xbus) return;
         LoginAuthRequest req{};
@@ -195,11 +205,12 @@ int main(int /*argc*/, char** /*argv*/) {
             LoginAuthResult r{};
             std::memcpy(&r, resp.payload_, sizeof(r));
             if (r.success_) std::exit(0);   // LoginService starts the desktop
-            gp->password->refused(r.locked_out_ ? "Too many tries" : "That password isn't right", r.retry_after_s_);
+            gp->password->refused(r.too_many_ ? "As many people are signed in as can be. Ask someone to sign out."
+                                  : r.locked_out_ ? "Too many tries" : "That password isn't right", r.retry_after_s_);
         });
         ::explicit_bzero(req.password_, sizeof(req.password_));
     });
-    auto middle = std::make_shared<FlexColumn>(Widgets{g->face, std::make_shared<Spacer>(0, 6), g->name, std::make_shared<Spacer>(0, 14),
+    auto middle = std::make_shared<FlexColumn>(Widgets{g->face, std::make_shared<Spacer>(0, 6), g->name, g->signed_in, std::make_shared<Spacer>(0, 14),
                                                        g->password->all, std::make_shared<Spacer>(0, 60)});
     middle->setGap(6);
     middle->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -311,7 +322,7 @@ int main(int /*argc*/, char** /*argv*/) {
                 LoginUsersPage p{};
                 std::memcpy(&p, msg.payload_, sizeof(p));
                 p.username_[sizeof(p.username_) - 1] = p.display_name_[sizeof(p.display_name_) - 1] = '\0';
-                if (p.valid_) { found->push_back({p.username_, p.display_name_[0] ? p.display_name_ : p.username_}); return; }
+                if (p.valid_) { found->push_back({p.username_, p.display_name_[0] ? p.display_name_ : p.username_, p.signed_in_ != 0}); return; }
                 gp->people = std::move(*found);
                 found->clear();
                 // The one this desktop is started for, else the first.
