@@ -16,6 +16,8 @@
 #include "xkit/application.h"
 #include "xkit/xbus_client.h"
 #include "xkit/sign_in.h"
+#include "xkit/translator.h"
+#include "xkit/local_time.h"
 #include "shared/icons.h"
 #include "shared/protocol.h"
 #include <algorithm>
@@ -63,9 +65,7 @@ std::string currentDate() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
     ::localtime_r(&t, &tm);
-    char buf[64];
-    std::strftime(buf, sizeof(buf), "%A, %B %e", &tm);
-    return buf;
+    return localTime(tm, "%A, %B %e", kMonthDay | kWeekday, false);   // ("12월 22일 화요일" in Korean)
 }
 
 // The layouts Settings offers (apps/Settings.xapp/src/moved.cc), the commonest.
@@ -101,7 +101,7 @@ struct Greeter {
         face->addChild(fbx::xkit::signin::face(people[i].login, people[i].name, 168));
         name->setText(people[i].name);
         // Theirs is open, behind: the password brings it back as they left it.
-        signed_in->setText(people[i].signed_in ? "Signed in" : "");
+        signed_in->setText(people[i].signed_in ? tr("Signed in") : "");
         password->clear();
         // The others, at the bottom left (not when there's only the one).
         others->clearChildren();
@@ -109,15 +109,16 @@ struct Greeter {
             for (size_t k = 0; k < people.size(); ++k) {
                 std::shared_ptr<Widget> who = text(people[k].name, 15);
                 if (people[k].signed_in) {
-                    auto both = std::make_shared<FlexColumn>(Widgets{who, text("Signed in", 12, kSoft)});
+                    auto both = std::make_shared<FlexColumn>(Widgets{who, text(tr("Signed in"), 12, kSoft)});
                     both->setGap(2);
                     who = both;
                 }
                 auto b = listButton({fbx::xkit::signin::face(people[k].login, people[k].name, 36), who},
                                     [this, k] { choose(k); }, 260, 10);
                 b->setBackgroundColor(k == chosen ? kGlass : Color{0, 0, 0, 0});
-                b->setAccessibilityLabel(people[k].name + (people[k].signed_in ? ", signed in" : "") +
-                                         (k == chosen ? ", chosen" : ""));
+                const char* says = people[k].signed_in ? (k == chosen ? "{0}, signed in, chosen" : "{0}, signed in")
+                                                       : (k == chosen ? "{0}, chosen" : "{0}");
+                b->setAccessibilityLabel(trf(says, {people[k].name}));
                 others->addChild(b);
             }
         }
@@ -137,9 +138,9 @@ struct Greeter {
             return r;
         };
         if (open_popup == "keyboard") {
-            popup->addChild(text("Keyboard layout", 15, kSoft));
+            popup->addChild(text(tr("Keyboard layout"), 15, kSoft));
             for (const Layout& l : kLayouts) {
-                auto b = listButton({text(l.name, 14)}, [this, &l] {
+                auto b = listButton({text(tr(l.name), 14)}, [this, &l] {
                     KeymapRequest r{};
                     std::strncpy(r.layout_, l.code, sizeof(r.layout_) - 1);
                     std::strncpy(r.variant_, l.variant, sizeof(r.variant_) - 1);
@@ -149,17 +150,17 @@ struct Greeter {
                 }, 260, 0);
                 b->setBorderRadius(6);
                 b->setBackgroundColor(Color{0, 0, 0, 0});
-                b->setAccessibilityLabel(l.name);
+                b->setAccessibilityLabel(tr(l.name));
                 popup->addChild(b);
             }
         } else if (open_popup == "access") {
-            popup->addChild(text("Accessibility", 15, kSoft));
-            popup->addChild(line(text("High contrast", 14), contrast));
-            popup->addChild(line(text("Bigger text", 14), bigger));
+            popup->addChild(text(tr("Accessibility"), 15, kSoft));
+            popup->addChild(line(text(tr("High contrast"), 14), contrast));
+            popup->addChild(line(text(tr("Bigger text"), 14), bigger));
         } else if (open_popup == "power") {
             auto act = [this](const char* sign, const char* word, std::function<void()> f) {
-                auto b = listButton({text(sign, 16), text(word, 14)}, [this, f] { show(""); f(); }, 200, 8);
-                b->setAccessibilityLabel(word);
+                auto b = listButton({text(sign, 16), text(tr(word), 14)}, [this, f] { show(""); f(); }, 200, 8);
+                b->setAccessibilityLabel(tr(word));
                 return b;
             };
             popup->addChild(act(ICON_SLEEP, "Sleep", [] { if (g_xbus) g_xbus->Call("com.freebsdx.Power", static_cast<uint32_t>(PowerOpcode::Suspend), {}, nullptr); }));
@@ -199,14 +200,14 @@ int main(int /*argc*/, char** /*argv*/) {
         LoginAuthRequest req{};
         std::strncpy(req.username_, gp->people[gp->chosen].login.c_str(), sizeof(req.username_) - 1);
         std::strncpy(req.password_, pw.c_str(), sizeof(req.password_) - 1);
-        gp->password->say("Signing in…");
+        gp->password->say(tr("Signing in…"));
         g_xbus->Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Authenticate),
                      {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [gp](const XBusMessage& resp) {
             LoginAuthResult r{};
             std::memcpy(&r, resp.payload_, sizeof(r));
             if (r.success_) std::exit(0);   // LoginService starts the desktop
-            gp->password->refused(r.too_many_ ? "As many people are signed in as can be. Ask someone to sign out."
-                                  : r.locked_out_ ? "Too many tries" : "That password isn't right", r.retry_after_s_);
+            gp->password->refused(tr(r.too_many_ ? "As many people are signed in as can be. Ask someone to sign out."
+                                     : r.locked_out_ ? "Too many tries" : "That password isn't right"), r.retry_after_s_);
         });
         ::explicit_bzero(req.password_, sizeof(req.password_));
     });
@@ -230,10 +231,10 @@ int main(int /*argc*/, char** /*argv*/) {
     kb->setFixedSize(76, 44);
     kb->setBorderRadius(22);
     kb->setBackgroundColor(kGlass);
-    kb->setAccessibilityLabel("Keyboard layout");
+    kb->setAccessibilityLabel(tr("Keyboard layout"));
     auto corner = std::make_shared<FlexRow>(Widgets{when, std::make_shared<Spacer>(8, 0), kb,
-        roundButton(ICON_ACCESSIBILITY, "Accessibility", [gp = g.get()] { gp->show("access"); }),
-        roundButton(ICON_POWER, "Power", [gp = g.get()] { gp->show("power"); })});
+        roundButton(ICON_ACCESSIBILITY, tr("Accessibility"), [gp = g.get()] { gp->show("access"); }),
+        roundButton(ICON_POWER, tr("Power"), [gp = g.get()] { gp->show("power"); })});
     corner->setGap(10);
     corner->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
@@ -242,13 +243,13 @@ int main(int /*argc*/, char** /*argv*/) {
         r.enabled_ = on ? 1u : 0u;
         tell("com.freebsdx.A11ySettings", static_cast<uint32_t>(AccessibilitySettingsOpcode::SetHighContrast), r);
     });
-    g->contrast->setAccessibilityLabel("High contrast");
+    g->contrast->setAccessibilityLabel(tr("High contrast"));
     g->bigger = std::make_shared<SwitchWidget>(false, [](bool on) {
         AccessibilityFontRequest r{};
         r.preset_ = on ? 2u : 1u;
         tell("com.freebsdx.A11ySettings", static_cast<uint32_t>(AccessibilitySettingsOpcode::SetFontSize), r);
     });
-    g->bigger->setAccessibilityLabel("Bigger text");
+    g->bigger->setAccessibilityLabel(tr("Bigger text"));
     g->popup = std::make_shared<FlexColumn>();
     g->popup->setGap(6);
     g->popup->setPadding(14);
@@ -281,7 +282,7 @@ int main(int /*argc*/, char** /*argv*/) {
     return XApplication::Run(root, "/tmp/freebsdx.sock",
                              /*sandboxed=*/false, /*is_shell=*/true,
         [g, wallpaper_slot](XBusClient& xbus) {
-            XApplication::setTitle("Login");
+            XApplication::setTitle(tr("Login"));
             g_xbus = &xbus;
 
             xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Register), {}, nullptr);
