@@ -46,9 +46,9 @@ std::shared_ptr<ButtonWidget> listButton(Widgets what, std::function<void()> pre
     row->setFixedSize(width - 16, 0);
     auto b = std::make_shared<ButtonWidget>(row, std::move(pressed));
     b->setPadding(8);
-    b->setBorderRadius(8);
+    b->setBorderRadius(radius::control);
     b->setFixedSize(width, 0);
-    b->setBackgroundColor(Color{0, 0, 0, 0});
+    b->setBackgroundColor(kTransparent);
     return b;
 }
 
@@ -107,15 +107,15 @@ struct Greeter {
         others->clearChildren();
         if (people.size() > 1) {
             for (size_t k = 0; k < people.size(); ++k) {
-                std::shared_ptr<Widget> who = text(people[k].name, 15);
+                std::shared_ptr<Widget> who = text(people[k].name, textSize(TextRole::Subtitle));
                 if (people[k].signed_in) {
-                    auto both = std::make_shared<FlexColumn>(Widgets{who, text(tr("Signed in"), 12, kSoft)});
+                    auto both = std::make_shared<FlexColumn>(Widgets{who, text(tr("Signed in"), textSize(TextRole::Body), kSoft)});
                     both->setGap(2);
                     who = both;
                 }
                 auto b = listButton({fbx::xkit::signin::face(people[k].login, people[k].name, 36), who},
                                     [this, k] { choose(k); }, 260, 10);
-                b->setBackgroundColor(k == chosen ? kGlass : Color{0, 0, 0, 0});
+                b->setBackgroundColor(k == chosen ? kGlass : kTransparent);
                 const char* says = people[k].signed_in ? (k == chosen ? "{0}, signed in, chosen" : "{0}, signed in")
                                                        : (k == chosen ? "{0}, chosen" : "{0}");
                 b->setAccessibilityLabel(trf(says, {people[k].name}));
@@ -138,9 +138,9 @@ struct Greeter {
             return r;
         };
         if (open_popup == "keyboard") {
-            popup->addChild(text(tr("Keyboard layout"), 15, kSoft));
+            popup->addChild(text(tr("Keyboard layout"), textSize(TextRole::Subtitle), kSoft));
             for (const Layout& l : kLayouts) {
-                auto b = listButton({text(tr(l.name), 14)}, [this, &l] {
+                auto b = listButton({text(tr(l.name), textSize(TextRole::Subtitle))}, [this, &l] {
                     KeymapRequest r{};
                     std::strncpy(r.layout_, l.code, sizeof(r.layout_) - 1);
                     std::strncpy(r.variant_, l.variant, sizeof(r.variant_) - 1);
@@ -148,18 +148,17 @@ struct Greeter {
                     showLayout(l.code);
                     show("");
                 }, 260, 0);
-                b->setBorderRadius(6);
-                b->setBackgroundColor(Color{0, 0, 0, 0});
+                b->setBackgroundColor(kTransparent);
                 b->setAccessibilityLabel(tr(l.name));
                 popup->addChild(b);
             }
         } else if (open_popup == "access") {
-            popup->addChild(text(tr("Accessibility"), 15, kSoft));
-            popup->addChild(line(text(tr("High contrast"), 14), contrast));
-            popup->addChild(line(text(tr("Bigger text"), 14), bigger));
+            popup->addChild(text(tr("Accessibility"), textSize(TextRole::Subtitle), kSoft));
+            popup->addChild(line(text(tr("High contrast"), textSize(TextRole::Subtitle)), contrast));
+            popup->addChild(line(text(tr("Bigger text"), textSize(TextRole::Subtitle)), bigger));
         } else if (open_popup == "power") {
             auto act = [this](const char* sign, const char* word, std::function<void()> f) {
-                auto b = listButton({text(sign, 16), text(tr(word), 14)}, [this, f] { show(""); f(); }, 200, 8);
+                auto b = listButton({text(sign, textSize(TextRole::Subtitle)), text(tr(word), textSize(TextRole::Subtitle))}, [this, f] { show(""); f(); }, 200, 8);
                 b->setAccessibilityLabel(tr(word));
                 return b;
             };
@@ -187,6 +186,11 @@ std::shared_ptr<Widget> anchored(std::shared_ptr<Widget> w, StackAnchor a, float
 
 }  // namespace
 
+// Over the wallpaper, in either theme (as the desktop's icons): a dark veil over it, light
+// words on that, and a dark glass for the pop-ups. The name under the picture keeps its
+// display size.
+constexpr Color kNoWallpaper{0.05f, 0.05f, 0.08f, 1.0f}, kScrim{0.0f, 0.0f, 0.0f, 0.50f}, kPopup{0.10f, 0.11f, 0.14f, 0.96f};
+
 int main(int /*argc*/, char** /*argv*/) {
     auto g = std::make_shared<Greeter>();
 
@@ -194,7 +198,7 @@ int main(int /*argc*/, char** /*argv*/) {
     g->face = std::make_shared<FlexColumn>();
     g->face->addChild(picture("", 168));
     g->name = text("", 28);
-    g->signed_in = text("", 14, kSoft);
+    g->signed_in = text("", textSize(TextRole::Subtitle), kSoft);
     g->password = std::make_shared<Password>([gp = g.get()](const std::string& pw) {
         if (gp->people.empty() || !g_xbus) return;
         LoginAuthRequest req{};
@@ -219,17 +223,17 @@ int main(int /*argc*/, char** /*argv*/) {
     // ── Bottom left: the others; bottom right: the time and the corner buttons ─
     g->others = std::make_shared<FlexColumn>();
     g->others->setGap(4);
-    g->clock = text(currentTime(), 20, kSoft);
-    g->date = text(currentDate(), 13, kSoft);
+    g->clock = text(currentTime(), textSize(TextRole::Title), kSoft);
+    g->date = text(currentDate(), textSize(TextRole::Body), kSoft);
     auto when = std::make_shared<FlexColumn>(Widgets{g->clock, g->date});
     when->setCrossAxisAlignment(CrossAxisAlignment::End);
-    g->layout_code = text("US", 13);
-    auto kb_row = std::make_shared<FlexRow>(Widgets{text(ICON_KEYBOARD, 16), g->layout_code});
+    g->layout_code = text("US", textSize(TextRole::Body));
+    auto kb_row = std::make_shared<FlexRow>(Widgets{text(ICON_KEYBOARD, textSize(TextRole::Subtitle)), g->layout_code});
     kb_row->setGap(6);
     kb_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
     auto kb = std::make_shared<ButtonWidget>(kb_row, [gp = g.get()] { gp->show("keyboard"); });
     kb->setFixedSize(76, 44);
-    kb->setBorderRadius(22);
+    kb->setBorderRadius(radius::pill(44));
     kb->setBackgroundColor(kGlass);
     kb->setAccessibilityLabel(tr("Keyboard layout"));
     auto corner = std::make_shared<FlexRow>(Widgets{when, std::make_shared<Spacer>(8, 0), kb,
@@ -253,18 +257,18 @@ int main(int /*argc*/, char** /*argv*/) {
     g->popup = std::make_shared<FlexColumn>();
     g->popup->setGap(6);
     g->popup->setPadding(14);
-    g->popup->setBorderRadius(12);
-    g->popup->setBackgroundColor(Color{0.10f, 0.11f, 0.14f, 0.96f});
+    g->popup->setBorderRadius(radius::card);
+    g->popup->setBackgroundColor(kPopup);
     g->popup->setVisibility(false);
 
     // Background stack: dark fallback → wallpaper slot → scrim → the rest
     auto wallpaper_bg = std::make_shared<ContainerWidget>(nullptr);
-    wallpaper_bg->setBackgroundColor(Color{0.05f, 0.05f, 0.08f, 1.0f});
+    wallpaper_bg->setBackgroundColor(kNoWallpaper);
     wallpaper_bg->setFixedSize(10000.0f, 10000.0f);
     auto wallpaper_slot = std::make_shared<FlexColumn>(Widgets{});
     wallpaper_slot->setFixedSize(10000.0f, 10000.0f);
     auto scrim = std::make_shared<ContainerWidget>(nullptr);
-    scrim->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.50f});
+    scrim->setBackgroundColor(kScrim);
     scrim->setFixedSize(10000.0f, 10000.0f);
 
     // (The middle column goes straight into the Stack: in a ContainerWidget it was 0x0.)
