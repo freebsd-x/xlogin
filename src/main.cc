@@ -5,7 +5,7 @@
 // is_shell=true → highest compositor priority; exclusive input routing.
 // Sends LoginOpcode::Register on connect so compositor routes all input here.
 // Lists users via LoginOpcode::ListUsers, authenticates via LoginOpcode::Authenticate.
-// On AuthResult{success_=1}: std::exit(0) — LoginService will spawn xshell.
+// On AuthResult{success_=1}: _exit(0) — LoginService will spawn xshell.
 //
 // The people who can sign in are listed (no name to type): one is chosen, with their
 // picture and the password. In the corner: the keyboard's layout, accessibility (high
@@ -209,7 +209,7 @@ int main(int /*argc*/, char** /*argv*/) {
                      {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [gp](const XBusMessage& resp) {
             LoginAuthResult r{};
             std::memcpy(&r, resp.payload_, sizeof(r));
-            if (r.success_) std::exit(0);   // LoginService starts the desktop
+            if (r.success_) ::_exit(0);   // LoginService starts the desktop. (Not exit(): the clock's thread still runs)
             gp->password->refused(tr(r.too_many_ ? "As many people are signed in as can be. Ask someone to sign out."
                                      : r.locked_out_ ? "Too many tries" : "That password isn't right"), r.retry_after_s_);
         });
