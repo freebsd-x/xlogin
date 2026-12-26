@@ -197,7 +197,7 @@ int main(int /*argc*/, char** /*argv*/) {
     // ── In the middle: the chosen one ─────────────────────────────────────────
     g->face = std::make_shared<FlexColumn>();
     g->face->addChild(picture("", 168));
-    g->name = text("", 28);
+    g->name = text("", textSize(TextRole::Display));
     g->signed_in = text("", textSize(TextRole::Subtitle), kSoft);
     g->password = std::make_shared<Password>([gp = g.get()](const std::string& pw) {
         if (gp->people.empty() || !g_xbus) return;
