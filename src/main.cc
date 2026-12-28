@@ -283,6 +283,7 @@ int main(int /*argc*/, char** /*argv*/) {
         return false;
     });
 
+    XApplication::setMayRest();
     return XApplication::Run(root, "/tmp/freebsdx.sock",
                              /*sandboxed=*/false, /*is_shell=*/true,
         [g, wallpaper_slot](XBusClient& xbus) {
@@ -338,16 +339,20 @@ int main(int /*argc*/, char** /*argv*/) {
             xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::ListUsers), {}, nullptr);
 
             // Once a second, on the UI thread: the clock, and the wait after wrong passwords.
+            // (Drawn again only when one of them says something else: asked for each second, the
+            // window looked for changes ten times a second all night, on a dark screen too.)
             std::thread([gp = g.get()] {
                 while (true) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     XApplication::post([gp] {
+                        bool changed = gp->password->waiting();   // (its last second, too)
                         if (const std::string t = currentTime(); t != gp->clock->text()) {
                             gp->clock->setText(t);
                             gp->date->setText(currentDate());
+                            changed = true;
                         }
                         gp->password->second();
-                        XApplication::requestFrame();
+                        if (changed) XApplication::requestFrame();
                     });
                 }
             }).detach();
