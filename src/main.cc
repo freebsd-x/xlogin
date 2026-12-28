@@ -283,6 +283,9 @@ int main(int /*argc*/, char** /*argv*/) {
         return false;
     });
 
+    // Told when the display is dark, all night maybe: nothing is laid out or drawn then (the
+    // password's caret blinked for nobody), and all as it is by now once it's lit.
+    XApplication::setOnShown([](bool) {});
     XApplication::setMayRest();
     return XApplication::Run(root, "/tmp/freebsdx.sock",
                              /*sandboxed=*/false, /*is_shell=*/true,
