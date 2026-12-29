@@ -15,6 +15,7 @@
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/xbus_client.h"
+#include "xkit/audio_player.h"
 #include "xkit/sign_in.h"
 #include "xkit/translator.h"
 #include "xkit/local_time.h"
@@ -293,7 +294,30 @@ int main(int /*argc*/, char** /*argv*/) {
             XApplication::setTitle(tr("Login"));
             g_xbus = &xbus;
 
-            xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Register), {}, nullptr);
+            // The desktop's answer says whether the start-up sound is to be played: once,
+            // for the first sign-in screen since the computer started, unless it's off in
+            // Settings. (Kept: a sound stops with its player.)
+            xbus.Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::Register), {}, [&xbus](const XBusMessage& m) {
+                uint32_t play = 0;
+                std::memcpy(&play, m.payload_, sizeof(play));
+                if (play != 1) return;
+                // Made on a thread of its own (a third of a second), played from this one.
+                std::thread([&xbus] {
+                    try {
+                        auto dawn = std::make_shared<std::vector<int16_t>>(fbx::xkit::AudioPlayer::startupSound());
+                        static fbx::xkit::AudioPlayer* sound = nullptr;   // (the drawing thread's)
+                        XApplication::post([&xbus, dawn] {
+                            static fbx::xkit::AudioPlayer player(xbus);
+                            sound = &player;
+                            (void)player.play(*dawn);
+                        });
+                        // Over, its stream is closed: not left open, silent, for as long as
+                        // the sign-in screen is there (it would stay among what's playing).
+                        std::this_thread::sleep_for(std::chrono::milliseconds(dawn->size() / 2 * 1000 / 44100 + 1000));
+                        XApplication::post([] { if (sound) sound->stop(); });
+                    } catch (...) {}   // (no memory for it: no sound)
+                }).detach();
+            });
 
             static const ImageFitMode kFitMap[] = {ImageFitMode::Cover, ImageFitMode::Contain, ImageFitMode::Stretch, ImageFitMode::Center};
             xbus.Call("com.freebsdx.Wallpaper", static_cast<uint32_t>(WallpaperOpcode::GetWallpaper), {},
