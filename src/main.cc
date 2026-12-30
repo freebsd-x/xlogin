@@ -5,6 +5,8 @@
 // is_shell=true → highest compositor priority; exclusive input routing.
 // Sends LoginOpcode::Register on connect so compositor routes all input here.
 // Lists users via LoginOpcode::ListUsers, authenticates via LoginOpcode::Authenticate.
+// Or by PIN (xserver/pin.h), for someone who has one and may use it now: AuthenticatePin,
+// sent once all its digits are typed; else the password, saying why when the PIN can't be.
 // On AuthResult{success_=1}: _exit(0) — LoginService will spawn xshell.
 //
 // The people who can sign in are listed (no name to type): one is chosen, with their
@@ -19,6 +21,7 @@
 #include "xkit/sign_in.h"
 #include "xkit/translator.h"
 #include "xkit/local_time.h"
+#include "xserver/pin.h"
 #include "shared/icons.h"
 #include "shared/protocol.h"
 #include <algorithm>
@@ -92,6 +95,10 @@ struct Greeter {
     std::shared_ptr<FlexColumn> face, others, popup;
     std::shared_ptr<TextWidget> name, signed_in, clock, date, layout_code;
     std::shared_ptr<Password> password;
+    std::shared_ptr<ButtonWidget> other_way;   // "Use my password instead", and back
+    unsigned pin_digits = 0;   // the chosen one's PIN, while that's what's asked for; 0: the password
+    unsigned may_digits = 0;   // ... while one may be tried at all
+    std::function<void(const std::string&)> try_pin;   // (an empty one asks)
     std::shared_ptr<SwitchWidget> contrast, bigger;
     std::string open_popup;   // "", "keyboard", "access", "power"
 
@@ -104,6 +111,9 @@ struct Greeter {
         // Theirs is open, behind: the password brings it back as they left it.
         signed_in->setText(people[i].signed_in ? tr("Signed in") : "");
         password->clear();
+        may_digits = 0;
+        usePin(0);
+        if (try_pin) try_pin("");   // (may theirs be used? the answer says how many digits)
         // The others, at the bottom left (not when there's only the one).
         others->clearChildren();
         if (people.size() > 1) {
@@ -125,6 +135,34 @@ struct Greeter {
         }
         password->field->focus();
         XApplication::requestFrame();
+    }
+
+    // (keep: what's typed stays, when the answer to "may a PIN be tried?" comes after a key.)
+    void usePin(unsigned digits, bool keep = false) {
+        pin_digits = digits;
+        if (!keep) password->field->setText("");
+        password->field->setPlaceholder(tr(digits ? "PIN" : "Password"));
+        other_way->setText(tr(digits ? "Use my password instead" : "Use my PIN instead"));
+        other_way->setVisibility(may_digits > 0);
+        XApplication::requestFrame();
+    }
+    void pinAnswer(int32_t r, bool tried) {
+        namespace pn = fbx::xserver::pin;
+        if (const unsigned d = pn::digitsOf(r)) {
+            may_digits = d;
+            if (!tried) {
+                usePin(d, true);
+                // Typed already, all of it (a quick hand, before the answer): tried now.
+                if (const std::string t = password->field->text(); t.size() == d && pn::valid(t) && try_pin) try_pin(t);
+            }
+            return;
+        }
+        if (tried && r == pn::kWrong) { password->refused(tr("That PIN isn't right"), 0); return; }
+        const pn::Verdict v = pn::fromAnswer(r);
+        if (v.may == pn::May::Wait) { password->refused(tr("That PIN isn't right"), v.wait_s); return; }
+        may_digits = 0;
+        usePin(0);
+        if (const char* why = pn::why(v.may); *why) password->say(tr(why));
     }
 
     void show(const std::string& which) {
@@ -202,6 +240,7 @@ int main(int /*argc*/, char** /*argv*/) {
     g->signed_in = text("", textSize(TextRole::Subtitle), kSoft);
     g->password = std::make_shared<Password>([gp = g.get()](const std::string& pw) {
         if (gp->people.empty() || !g_xbus) return;
+        if (gp->pin_digits && fbx::xserver::pin::valid(pw)) { gp->try_pin(pw); return; }
         LoginAuthRequest req{};
         std::strncpy(req.username_, gp->people[gp->chosen].login.c_str(), sizeof(req.username_) - 1);
         std::strncpy(req.password_, pw.c_str(), sizeof(req.password_) - 1);
@@ -216,8 +255,38 @@ int main(int /*argc*/, char** /*argv*/) {
         });
         ::explicit_bzero(req.password_, sizeof(req.password_));
     });
+    // The PIN: tried once all its digits are typed (no Enter needed).
+    g->try_pin = [gp = g.get()](const std::string& pin) {
+        if (gp->people.empty() || !g_xbus) return;
+        LoginAuthRequest req{};
+        std::strncpy(req.username_, gp->people[gp->chosen].login.c_str(), sizeof(req.username_) - 1);
+        std::strncpy(req.password_, pin.c_str(), sizeof(req.password_) - 1);
+        const bool tried = !pin.empty();
+        const std::string who = gp->people[gp->chosen].login;
+        if (tried) gp->password->say(tr("Signing in…"));
+        g_xbus->Call("com.freebsdx.Login", static_cast<uint32_t>(LoginOpcode::AuthenticatePin),
+                     {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, [gp, tried, who](const XBusMessage& resp) {
+            LoginAuthResult r{};
+            std::memcpy(&r, resp.payload_, sizeof(r));
+            if (r.success_) ::_exit(0);   // (as for the password)
+            if (gp->people.empty() || gp->people[gp->chosen].login != who) return;   // (another chosen since)
+            if (r.too_many_) { gp->password->refused(tr("As many people are signed in as can be. Ask someone to sign out."), 0); return; }
+            if (tried && r.pin_ == fbx::xserver::pin::kRight) { gp->password->say(""); return; }
+            gp->pinAnswer(r.pin_, tried);
+        });
+        ::explicit_bzero(req.password_, sizeof(req.password_));
+    };
+    g->password->field->setOnChanged([gp = g.get()](const std::string& t) {
+        if (gp->pin_digits && t.size() == gp->pin_digits && fbx::xserver::pin::valid(t) && !gp->password->waiting())
+            gp->try_pin(t);
+    });
+    g->other_way = std::make_shared<ButtonWidget>(tr("Use my password instead"), [gp = g.get()] {
+        gp->usePin(gp->pin_digits ? 0 : gp->may_digits);
+        gp->password->field->focus();
+    });
+    g->other_way->setVisibility(false);
     auto middle = std::make_shared<FlexColumn>(Widgets{g->face, std::make_shared<Spacer>(0, 6), g->name, g->signed_in, std::make_shared<Spacer>(0, 14),
-                                                       g->password->all, std::make_shared<Spacer>(0, 60)});
+                                                       g->password->all, g->other_way, std::make_shared<Spacer>(0, 60)});
     middle->setGap(6);
     middle->setCrossAxisAlignment(CrossAxisAlignment::Center);
 
