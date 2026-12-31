@@ -161,7 +161,7 @@ struct Greeter {
         const pn::Verdict v = pn::fromAnswer(r);
         if (v.may == pn::May::Wait) { password->refused(tr("That PIN isn't right"), v.wait_s); return; }
         may_digits = 0;
-        usePin(0);
+        usePin(0, !tried);   // (only asked: what's typed meanwhile is the password's start)
         if (const char* why = pn::why(v.may); *why) password->say(tr(why));
     }
 
